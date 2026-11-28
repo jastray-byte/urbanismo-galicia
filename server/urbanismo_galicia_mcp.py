@@ -27,6 +27,11 @@ _SERVER_DIR = str(Path(__file__).resolve().parent)
 if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 
+from dxf_exporter import (  # noqa: E402
+    build_parcel_dxf,
+    parse_inspire_buildings_gml,
+    parse_inspire_parcel_gml,
+)
 from pdf_report import build_urbanismo_pdf  # noqa: E402
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -49,9 +54,12 @@ CATASTRO_CALLE_BASE = (
     "https://ovc.catastro.meh.es/ovcservweb/ovcswlocalizacionrc/ovccallejero.asmx"
 )
 CATASTRO_WMS_URL = "https://ovc.catastro.meh.es/Cartografia/WMS/ServidorWMS.aspx"
+CATASTRO_WFS_CP_URL = "https://ovc.catastro.meh.es/INSPIRE/wfsCP.aspx"
+CATASTRO_WFS_BU_URL = "https://ovc.catastro.meh.es/INSPIRE/wfsBU.aspx"
 CARTOCIUDAD_CANDIDATES_URL = (
     "https://www.cartociudad.es/geocoder/api/geocoder/candidatesJsonp"
 )
+GALICIA_PROVINCIAS = ["A CORUÑA", "LUGO", "OURENSE", "PONTEVEDRA"]
 
 PBA_ORDENACION_SERVICES: list[str] = [
     "PBA/ModeloAsentamento",
@@ -218,16 +226,8 @@ async def _catastro_rc_from_coords(
     }
 
 
-async def _catastro_datos_no_protegidos(
-    client: httpx.AsyncClient, rc: str
-) -> dict[str, Any]:
-    rc_clean = _clean_rc(rc)
-    url = f"{CATASTRO_CALLE_BASE}/Consulta_DNPRC"
-    resp = await client.get(
-        url, params={"Provincia": "", "Municipio": "", "RC": rc_clean}
-    )
-    resp.raise_for_status()
-    root = ET.fromstring(resp.text)
+def _parse_catastro_dnp_xml(root: ET.Element, consulta_label: str = "") -> dict[str, Any]:
+    """Parsea respuestas XML de Consulta_DNPRC y Consulta_DNPPP de Catastro OVC."""
     ns = "{http://www.catastro.meh.es/}"
     err = root.find(f".//{ns}des")
     if err is not None and err.text:
@@ -246,15 +246,17 @@ async def _catastro_datos_no_protegidos(
         sup = (bi.findtext(f".//{ns}sfc") or "").strip()
         ant = (bi.findtext(f".//{ns}ant") or "").strip()
         ldt = (bi.findtext(f".//{ns}ldt") or "").strip()
-        inmuebles.append(
-            {
-                "rc": rc_full,
-                "uso": uso,
-                "superficie_m2": sup,
-                "ano_construccion": ant,
-                "localizacion": ldt,
-            }
-        )
+        paraje = (bi.findtext(f".//{ns}npa") or "").strip()
+        inmueble: dict[str, Any] = {
+            "rc": rc_full,
+            "uso": uso,
+            "superficie_m2": sup,
+            "ano_construccion": ant,
+            "localizacion": ldt,
+        }
+        if paraje:
+            inmueble["paraje"] = paraje
+        inmuebles.append(inmueble)
 
     if not inmuebles:
         for rcdnp in root.findall(f".//{ns}rcdnp"):
@@ -273,22 +275,39 @@ async def _catastro_datos_no_protegidos(
                 pu = (loint.findtext(f"{ns}pu") or "").strip()
                 planta_puerta = f"Es:{es} Pt:{pt} Pu:{pu}".strip()
             dp = (rcdnp.findtext(f".//{ns}dp") or "").strip()
-            inmuebles.append(
-                {
-                    "rc": rc_full,
-                    "planta_puerta": planta_puerta,
-                    "codigo_postal": dp,
-                }
-            )
+            paraje = (rcdnp.findtext(f".//{ns}npa") or "").strip()
+            inmueble_dnp: dict[str, Any] = {
+                "rc": rc_full,
+                "planta_puerta": planta_puerta,
+                "codigo_postal": dp,
+            }
+            if paraje:
+                inmueble_dnp["paraje"] = paraje
+            inmuebles.append(inmueble_dnp)
+
+    subparcelas: list[dict[str, str]] = []
+    for spr in root.findall(f".//{ns}spr"):
+        subparcelas.append(
+            {
+                "subparcela": (spr.findtext(f"{ns}cspr") or "").strip(),
+                "cultivo_calificacion": (spr.findtext(f".//{ns}ds") or "").strip(),
+                "superficie_m2": (spr.findtext(f".//{ns}ssp") or "").strip(),
+                "intensidad_productiva": (spr.findtext(f".//{ns}ip") or "").strip(),
+            }
+        )
 
     cp = (root.findtext(f".//{ns}loine/{ns}cp") or "").strip()
     cm = (root.findtext(f".//{ns}loine/{ns}cm") or "").strip()
     codine_cat = f"{cp.zfill(2)}{cm.zfill(3)}" if cp and cm else ""
     municipio_cat = (root.findtext(f".//{ns}dt/{ns}nm") or "").strip()
     provincia_cat = (root.findtext(f".//{ns}dt/{ns}np") or "").strip()
+    rc_parcela_14 = ""
+    if inmuebles and inmuebles[0].get("rc"):
+        rc_parcela_14 = str(inmuebles[0]["rc"])[:14]
 
-    return {
-        "rc_consultada": rc_clean,
+    out: dict[str, Any] = {
+        "rc_consultada": consulta_label,
+        "rc_parcela": rc_parcela_14,
         "codine": codine_cat,
         "municipio": municipio_cat,
         "provincia": provincia_cat,
@@ -296,6 +315,121 @@ async def _catastro_datos_no_protegidos(
         "bienes": inmuebles[:25],
         "truncado": len(inmuebles) > 25,
     }
+    if subparcelas:
+        out["subparcelas_rusticas"] = subparcelas
+    return out
+
+
+async def _catastro_datos_no_protegidos(
+    client: httpx.AsyncClient, rc: str
+) -> dict[str, Any]:
+    rc_clean = _clean_rc(rc)
+    url = f"{CATASTRO_CALLE_BASE}/Consulta_DNPRC"
+    resp = await client.get(
+        url, params={"Provincia": "", "Municipio": "", "RC": rc_clean}
+    )
+    resp.raise_for_status()
+    root = ET.fromstring(resp.text)
+    return _parse_catastro_dnp_xml(root, consulta_label=rc_clean)
+
+
+def _norm_prov_galicia(provincia: str) -> list[str]:
+    p = (provincia or "").strip().upper()
+    if not p:
+        return GALICIA_PROVINCIAS
+    if "CORU" in p:
+        return ["A CORUÑA"]
+    if "LUGO" in p:
+        return ["LUGO"]
+    if "OUREN" in p or "OREN" in p:
+        return ["OURENSE"]
+    if "PONTE" in p:
+        return ["PONTEVEDRA"]
+    return [p]
+
+
+async def _catastro_rustica_dnppp(
+    client: httpx.AsyncClient,
+    municipio: str,
+    poligono: str,
+    parcela: str,
+    provincia: str = "",
+) -> dict[str, Any]:
+    muni_clean = re.sub(r"\s+", " ", (municipio or "").strip()).upper()
+    pol_clean = re.sub(r"\D", "", str(poligono or ""))
+    par_clean = re.sub(r"\D", "", str(parcela or ""))
+    if not muni_clean or not pol_clean or not par_clean:
+        raise ValueError(
+            "Para consulta rústica debes indicar `municipio`, `poligono` y `parcela`."
+        )
+
+    url = f"{CATASTRO_CALLE_BASE}/Consulta_DNPPP"
+    last_err = ""
+    for prov in _norm_prov_galicia(provincia):
+        resp = await client.get(
+            url,
+            params={
+                "Provincia": prov,
+                "Municipio": muni_clean,
+                "Poligono": pol_clean,
+                "Parcela": par_clean,
+            },
+        )
+        resp.raise_for_status()
+        parsed = _parse_catastro_dnp_xml(
+            ET.fromstring(resp.text),
+            consulta_label=f"{muni_clean} P{pol_clean}-P{par_clean}",
+        )
+        if not parsed.get("error"):
+            return parsed
+        last_err = str(parsed["error"])
+
+    raise ValueError(
+        f"Catastro OVC (rústica) no encontró {muni_clean} Polígono {pol_clean} Parcela {par_clean}: {last_err}"
+    )
+
+
+async def _fetch_inspire_parcel_gml(client: httpx.AsyncClient, rc14: str) -> bytes:
+    resp = await client.get(
+        CATASTRO_WFS_CP_URL,
+        params={
+            "service": "wfs",
+            "version": "2.0.0",
+            "request": "GetFeature",
+            "StoredQuery_ID": "GetParcel",
+            "REFCAT": rc14,
+            "SRSName": "EPSG::25829",
+        },
+    )
+    resp.raise_for_status()
+    if b"ExceptionReport" in resp.content or b"CadastralParcel" not in resp.content:
+        raise ValueError(
+            f"WFS INSPIRE de Catastro no devolvió geometría de parcela para '{rc14}'."
+        )
+    return resp.content
+
+
+async def _fetch_inspire_buildings_gml(
+    client: httpx.AsyncClient, rc14: str
+) -> list[list[tuple[float, float]]]:
+    try:
+        resp = await client.get(
+            CATASTRO_WFS_BU_URL,
+            params={
+                "service": "wfs",
+                "version": "2.0.0",
+                "request": "GetFeature",
+                "StoredQuery_ID": "GetBuildingByParcel",
+                "REFCAT": rc14,
+                "SRSName": "EPSG::25829",
+            },
+        )
+        resp.raise_for_status()
+        if b"ExceptionReport" in resp.content:
+            return []
+        return parse_inspire_buildings_gml(resp.content)
+    except Exception:
+        return []
 
 
 async def _identify_ideg_service(
@@ -579,6 +713,10 @@ async def _resolve_location(
     y: float | None = None,
     srs: str = "EPSG:25829",
     direccion: str = "",
+    municipio: str = "",
+    poligono: str = "",
+    parcela: str = "",
+    provincia: str = "",
 ) -> dict[str, Any]:
     rc = _clean_rc(referencia_catastral)
     notes: list[str] = []
@@ -594,6 +732,17 @@ async def _resolve_location(
             catastro_info["datos_inmuebles"] = dnprc
         except Exception as exc:
             catastro_info["datos_inmuebles_error"] = str(exc)
+    elif (municipio or "").strip() and str(poligono or "").strip() and str(parcela or "").strip():
+        rustica = await _catastro_rustica_dnppp(
+            client, municipio, str(poligono), str(parcela), provincia
+        )
+        rc_rus = _clean_rc(rustica.get("rc_parcela") or "")
+        if len(rc_rus) < 14:
+            raise ValueError("Catastro rústica no devolvió una Referencia Catastral válida.")
+        coord_data = await _catastro_coords_from_rc(client, rc_rus, "EPSG:25829")
+        x29, y29 = coord_data["x"], coord_data["y"]
+        catastro_info = coord_data
+        catastro_info["datos_inmuebles"] = rustica
     elif x is not None and y is not None:
         x29, y29, coord_notes = _normalize_xy_to_25829(x, y, srs)
         notes.extend(coord_notes)
@@ -694,6 +843,10 @@ async def _collect_full_ficha(
     client: httpx.AsyncClient,
     referencia_catastral: str = "",
     direccion: str = "",
+    municipio: str = "",
+    poligono: str = "",
+    parcela: str = "",
+    provincia: str = "",
     x: float | None = None,
     y: float | None = None,
     srs: str = "EPSG:25829",
@@ -707,6 +860,10 @@ async def _collect_full_ficha(
         y=y,
         srs=srs,
         direccion=direccion,
+        municipio=municipio,
+        poligono=poligono,
+        parcela=parcela,
+        provincia=provincia,
     )
     x29, y29 = loc["x_25829"], loc["y_25829"]
     cod = str(loc["concello_galicia"].get("codine") or "")
@@ -774,13 +931,17 @@ async def _collect_full_ficha(
 async def localizar_parcela_catastro(
     referencia_catastral: str = "",
     direccion: str = "",
+    municipio: str = "",
+    poligono: str = "",
+    parcela: str = "",
+    provincia: str = "",
     x: float | None = None,
     y: float | None = None,
     srs: str = "EPSG:25829",
 ) -> str:
     """Localiza una parcela en Catastro (OVC) / CartoCiudad (IGN) y obtiene sus coordenadas
     EPSG:25829/EPSG:4326, datos catastrales no protegidos y código INE del concello gallego.
-    Admite Referencia Catastral, dirección postal o coordenadas.
+    Admite Referencia Catastral, dirección postal, polígono/parcela rústica o coordenadas.
     """
     async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
         loc = await _resolve_location(
@@ -790,8 +951,134 @@ async def localizar_parcela_catastro(
             y=y,
             srs=srs,
             direccion=direccion,
+            municipio=municipio,
+            poligono=poligono,
+            parcela=parcela,
+            provincia=provincia,
         )
     return json.dumps(loc, indent=2, ensure_ascii=False)
+
+
+@mcp.tool()
+async def consultar_catastro_rustica(
+    municipio: str,
+    poligono: str,
+    parcela: str,
+    provincia: str = "",
+) -> str:
+    """Consulta una parcela rústica en Catastro (OVC `Consulta_DNPPP`) por municipio,
+    polígono y parcela en Galicia, devolviendo Referencia Catastral, paraje, subparcelas de
+    cultivo (`lspr`), coordenadas `EPSG:25829` y código INE del concello.
+    """
+    async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
+        loc = await _resolve_location(
+            client,
+            municipio=municipio,
+            poligono=poligono,
+            parcela=parcela,
+            provincia=provincia,
+        )
+    return json.dumps(loc, indent=2, ensure_ascii=False)
+
+
+@mcp.tool()
+async def descargar_parcela_dxf_gml(
+    carpeta_salida: str,
+    referencia_catastral: str = "",
+    direccion: str = "",
+    municipio: str = "",
+    poligono: str = "",
+    parcela: str = "",
+    provincia: str = "",
+    x: float | None = None,
+    y: float | None = None,
+    srs: str = "EPSG:25829",
+    formato: str = "ambos",
+    incluir_edificacion: bool = True,
+    incluir_vertices: bool = False,
+    nombre_base: str = "",
+) -> str:
+    """Descarga la geometría oficial INSPIRE de Catastro en formato `.gml` y/o genera un
+    plano `.dxf` georreferenciado en metros (`EPSG:25829` ETRS89 UTM Huso 29N) para AutoCAD.
+
+    Parámetros:
+    - carpeta_salida: Ruta de la carpeta destino (pregunta al usuario si no la ha indicado).
+    - formato: 'ambos' (por defecto, .dxf + .gml), 'dxf' o 'gml'.
+    - incluir_edificacion: Si es True, añade en la capa `CATASTRO_EDIFICACION` las huellas
+      de edificación del WFS INSPIRE (`wfsBU`) cuando existan.
+    - incluir_vertices: Si es True, añade puntos y etiquetas `V1, V2...` en `CATASTRO_VERTICES`.
+    """
+    carpeta_clean = (carpeta_salida or "").strip()
+    if not carpeta_clean:
+        return json.dumps(
+            {
+                "requiere_carpeta": True,
+                "mensaje": "No se indicó carpeta de destino. Pregunta al usuario en qué carpeta desea guardar los archivos DXF/GML.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    fmt = (formato or "ambos").lower().strip()
+    if fmt not in {"ambos", "dxf", "gml"}:
+        fmt = "ambos"
+
+    async with httpx.AsyncClient(headers=HEADERS, timeout=20.0, follow_redirects=True) as client:
+        loc = await _resolve_location(
+            client,
+            referencia_catastral=referencia_catastral,
+            x=x,
+            y=y,
+            srs=srs,
+            direccion=direccion,
+            municipio=municipio,
+            poligono=poligono,
+            parcela=parcela,
+            provincia=provincia,
+        )
+        rc14 = _clean_rc(loc.get("catastro", {}).get("rc_parcela") or "")[:14]
+        if len(rc14) < 14:
+            raise ValueError("No se pudo obtener una Referencia Catastral de 14 caracteres.")
+
+        gml_bytes = await _fetch_inspire_parcel_gml(client, rc14)
+        building_rings: list[list[tuple[float, float]]] = []
+        if fmt in {"ambos", "dxf"} and incluir_edificacion:
+            building_rings = await _fetch_inspire_buildings_gml(client, rc14)
+
+    out_dir = Path(carpeta_clean).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_base = (nombre_base or "").strip()
+    base = re.sub(r'[<>:"/\\|?*]+', "_", raw_base) if raw_base else f"Parcela_{rc14}"
+
+    resultado: dict[str, Any] = {
+        "rc_parcela": rc14,
+        "direccion_catastral": loc.get("catastro", {}).get("direccion_catastral", ""),
+        "concello": loc.get("concello_galicia", {}),
+        "srs": "EPSG:25829",
+    }
+
+    if fmt in {"ambos", "gml"}:
+        gml_path = out_dir / f"{base}.gml"
+        gml_path.write_bytes(gml_bytes)
+        resultado["gml_generado"] = str(gml_path)
+        resultado["gml_bytes"] = len(gml_bytes)
+
+    if fmt in {"ambos", "dxf"}:
+        geom = parse_inspire_parcel_gml(gml_bytes)
+        dxf_path = out_dir / f"{base}.dxf"
+        dxf_info = build_parcel_dxf(
+            output_path=dxf_path,
+            rc_parcela=rc14,
+            parcel_geom=geom,
+            building_rings=building_rings,
+            incluir_vertices=incluir_vertices,
+        )
+        resultado["dxf_generado"] = dxf_info["dxf_path"]
+        resultado["area_gml_m2"] = dxf_info["area_gml_m2"]
+        resultado["vertices_parcela"] = dxf_info["vertices_parcela"]
+        resultado["edificaciones_incluidas"] = dxf_info["edificaciones_incluidas"]
+
+    return json.dumps(resultado, indent=2, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -984,19 +1271,28 @@ async def consultar_siotuga_planeamiento(
 async def ficha_urbanistica_completa(
     referencia_catastral: str = "",
     direccion: str = "",
+    municipio: str = "",
+    poligono: str = "",
+    parcela: str = "",
+    provincia: str = "",
     x: float | None = None,
     y: float | None = None,
     srs: str = "EPSG:25829",
     grupo_pba: str = "todas",
 ) -> str:
     """Genera una ficha urbanística preliminar completa en Galicia a partir de una
-    Referencia Catastral, dirección postal o coordenadas, combinando Catastro + SIOTUGA + PBA.
+    Referencia Catastral, dirección postal, polígono/parcela rústica o coordenadas,
+    combinando Catastro + SIOTUGA + PBA.
     """
     async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
         ficha = await _collect_full_ficha(
             client,
             referencia_catastral=referencia_catastral,
             direccion=direccion,
+            municipio=municipio,
+            poligono=poligono,
+            parcela=parcela,
+            provincia=provincia,
             x=x,
             y=y,
             srs=srs,
@@ -1010,6 +1306,10 @@ async def generar_informe_urbanistico_pdf(
     carpeta_salida: str,
     referencia_catastral: str = "",
     direccion: str = "",
+    municipio: str = "",
+    poligono: str = "",
+    parcela: str = "",
+    provincia: str = "",
     x: float | None = None,
     y: float | None = None,
     srs: str = "EPSG:25829",
@@ -1018,7 +1318,7 @@ async def generar_informe_urbanistico_pdf(
     incluir_plano_catastral: bool = True,
 ) -> str:
     """Genera un informe urbanístico completo en formato .pdf (A4) en `carpeta_salida` a partir
-    de una Referencia Catastral, dirección postal o coordenadas.
+    de una Referencia Catastral, dirección postal, polígono/parcela rústica o coordenadas.
 
     Importante: si el usuario no ha indicado previamente en qué carpeta guardar el informe,
     pregúntale primero antes de llamar a esta herramienta.
@@ -1039,6 +1339,10 @@ async def generar_informe_urbanistico_pdf(
             client,
             referencia_catastral=referencia_catastral,
             direccion=direccion,
+            municipio=municipio,
+            poligono=poligono,
+            parcela=parcela,
+            provincia=provincia,
             x=x,
             y=y,
             srs=srs,
@@ -1066,6 +1370,8 @@ async def generar_informe_urbanistico_pdf(
 
     if referencia_catastral:
         criterio = f"Referencia Catastral: {_clean_rc(referencia_catastral)}"
+    elif municipio and poligono and parcela:
+        criterio = f"Rústica: {municipio.strip()} · Polígono {poligono} · Parcela {parcela}"
     elif direccion:
         criterio = f"Dirección postal: {direccion.strip()}"
     else:
