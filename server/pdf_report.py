@@ -253,6 +253,26 @@ def build_urbanismo_pdf(
             pdf.set_text_color(*COLOR_GRIS)
             pdf.cell(0, 5, f"... relación truncada a los primeros {len(bienes)} inmuebles de {total_b}.", new_x="LMARGIN", new_y="NEXT")
 
+    mdt = ficha.get("altimetria_mdt") if isinstance(ficha.get("altimetria_mdt"), dict) else {}
+    if mdt.get("disponible"):
+        pdf.ln(2.5)
+        pdf.set_font(font_family, "B", 8.5)
+        pdf.set_text_color(*COLOR_AZUL)
+        pdf.cell(0, 6, "Altimetría y relieve orientativo en parcela (MDT 2m PNOA - IDEG):", new_x="LMARGIN", new_y="NEXT")
+        pdf.kv_row(
+            "Cotas extremas (Z)",
+            f"Mínima: {mdt.get('z_min_m')} m  ·  Máxima: {mdt.get('z_max_m')} m  ·  Desnivel: {mdt.get('desnivel_m')} m",
+            shade=True,
+        )
+        pend_txt = (
+            f"Media: {mdt.get('pendiente_media_pct')}%  ·  Máxima local: {mdt.get('pendiente_max_pct')}%"
+            if mdt.get("pendiente_media_pct") is not None
+            else "No calculable por tamaño de parcela"
+        )
+        pdf.kv_row("Pendiente estimada", pend_txt, shade=False)
+        pdf.kv_row("Criterio curvas nivel", str(mdt.get("criterio_curvas") or "—"), shade=True)
+        pdf.kv_row("Aviso topográfico", str(mdt.get("aviso_topografico") or ""), shade=False)
+
     # 2. Plano de situación catastral
     if plano_catastral_png:
         if pdf.get_y() > 175:

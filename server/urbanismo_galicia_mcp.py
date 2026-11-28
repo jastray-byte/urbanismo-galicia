@@ -32,6 +32,7 @@ from dxf_exporter import (  # noqa: E402
     parse_inspire_buildings_gml,
     parse_inspire_parcel_gml,
 )
+from mdt_contours import fetch_parcel_mdt_contours  # noqa: E402
 from pdf_report import build_urbanismo_pdf  # noqa: E402
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -996,17 +997,22 @@ async def descargar_parcela_dxf_gml(
     formato: str = "ambos",
     incluir_edificacion: bool = True,
     incluir_vertices: bool = False,
+    incluir_curvas_nivel: bool = True,
+    equidistancia_m: float = 0.0,
     nombre_base: str = "",
 ) -> str:
     """Descarga la geometría oficial INSPIRE de Catastro en formato `.gml` y/o genera un
-    plano `.dxf` georreferenciado en metros (`EPSG:25829` ETRS89 UTM Huso 29N) para AutoCAD.
+    plano `.dxf` georreferenciado en metros (`EPSG:25829` ETRS89 UTM Huso 29N) para AutoCAD,
+    con curvas de nivel 3D adaptativas desde el MDT 2m (PNOA - IDEG).
 
     Parámetros:
     - carpeta_salida: Ruta de la carpeta destino (pregunta al usuario si no la ha indicado).
     - formato: 'ambos' (por defecto, .dxf + .gml), 'dxf' o 'gml'.
-    - incluir_edificacion: Si es True, añade en la capa `CATASTRO_EDIFICACION` las huellas
-      de edificación del WFS INSPIRE (`wfsBU`) cuando existan.
+    - incluir_edificacion: Si es True, añade en `CATASTRO_EDIFICACION` las huellas del WFS INSPIRE.
     - incluir_vertices: Si es True, añade puntos y etiquetas `V1, V2...` en `CATASTRO_VERTICES`.
+    - incluir_curvas_nivel: Si es True, analiza el relieve de la parcela en el MDT 2m de la IDEG
+      y dibuja curvas 3D y cotas puntuales en `CATASTRO_MDT_*`.
+    - equidistancia_m: 0.0 (automático según desnivel de la parcela) o valor manual en metros (ej. 0.5, 1.0).
     """
     carpeta_clean = (carpeta_salida or "").strip()
     if not carpeta_clean:
@@ -1041,9 +1047,35 @@ async def descargar_parcela_dxf_gml(
             raise ValueError("No se pudo obtener una Referencia Catastral de 14 caracteres.")
 
         gml_bytes = await _fetch_inspire_parcel_gml(client, rc14)
+        geom = parse_inspire_parcel_gml(gml_bytes) if fmt in {"ambos", "dxf"} else {}
         building_rings: list[list[tuple[float, float]]] = []
-        if fmt in {"ambos", "dxf"} and incluir_edificacion:
-            building_rings = await _fetch_inspire_buildings_gml(client, rc14)
+        mdt_data: dict[str, Any] | None = None
+
+        if fmt in {"ambos", "dxf"}:
+            tasks: list[Any] = []
+            if incluir_edificacion:
+                tasks.append(_fetch_inspire_buildings_gml(client, rc14))
+            if incluir_curvas_nivel:
+                tasks.append(
+                    fetch_parcel_mdt_contours(
+                        client,
+                        exteriors=geom.get("exteriors") or [],
+                        interiors=geom.get("interiors") or [],
+                        equidistancia_m=equidistancia_m,
+                    )
+                )
+            if tasks:
+                res_list = await asyncio.gather(*tasks, return_exceptions=True)
+                idx = 0
+                if incluir_edificacion:
+                    if not isinstance(res_list[idx], Exception):
+                        building_rings = res_list[idx]
+                    idx += 1
+                if incluir_curvas_nivel:
+                    if isinstance(res_list[idx], Exception):
+                        mdt_data = {"disponible": False, "motivo": str(res_list[idx])}
+                    else:
+                        mdt_data = res_list[idx]
 
     out_dir = Path(carpeta_clean).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1064,7 +1096,6 @@ async def descargar_parcela_dxf_gml(
         resultado["gml_bytes"] = len(gml_bytes)
 
     if fmt in {"ambos", "dxf"}:
-        geom = parse_inspire_parcel_gml(gml_bytes)
         dxf_path = out_dir / f"{base}.dxf"
         dxf_info = build_parcel_dxf(
             output_path=dxf_path,
@@ -1072,11 +1103,17 @@ async def descargar_parcela_dxf_gml(
             parcel_geom=geom,
             building_rings=building_rings,
             incluir_vertices=incluir_vertices,
+            mdt_data=mdt_data,
         )
         resultado["dxf_generado"] = dxf_info["dxf_path"]
         resultado["area_gml_m2"] = dxf_info["area_gml_m2"]
         resultado["vertices_parcela"] = dxf_info["vertices_parcela"]
         resultado["edificaciones_incluidas"] = dxf_info["edificaciones_incluidas"]
+        resultado["curvas_nivel_dibujadas"] = dxf_info["curvas_nivel_dibujadas"]
+        if mdt_data is not None:
+            resultado["altimetria_mdt"] = {
+                k: v for k, v in mdt_data.items() if k not in {"curvas", "cotas_vertices"}
+            }
 
     return json.dumps(resultado, indent=2, ensure_ascii=False)
 
@@ -1316,6 +1353,7 @@ async def generar_informe_urbanistico_pdf(
     grupo_pba: str = "todas",
     nombre_archivo: str = "",
     incluir_plano_catastral: bool = True,
+    incluir_altimetria_mdt: bool = True,
 ) -> str:
     """Genera un informe urbanístico completo en formato .pdf (A4) en `carpeta_salida` a partir
     de una Referencia Catastral, dirección postal, polígono/parcela rústica o coordenadas.
@@ -1334,7 +1372,7 @@ async def generar_informe_urbanistico_pdf(
             ensure_ascii=False,
         )
 
-    async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(headers=HEADERS, timeout=20.0, follow_redirects=True) as client:
         ficha = await _collect_full_ficha(
             client,
             referencia_catastral=referencia_catastral,
@@ -1349,11 +1387,32 @@ async def generar_informe_urbanistico_pdf(
             grupo_pba=grupo_pba,
         )
         loc = ficha["resumen_localizacion"]
-        plano_png: bytes | None = None
-        if incluir_plano_catastral:
-            plano_png = await _fetch_catastro_wms_png(
-                client, loc["x_25829"], loc["y_25829"]
-            )
+        rc14 = _clean_rc(loc.get("catastro", {}).get("rc_parcela") or "")[:14]
+
+        async def _get_mdt_summary() -> dict[str, Any] | None:
+            if not incluir_altimetria_mdt or len(rc14) < 14:
+                return None
+            try:
+                gml_b = await _fetch_inspire_parcel_gml(client, rc14)
+                geom = parse_inspire_parcel_gml(gml_b)
+                mdt = await fetch_parcel_mdt_contours(
+                    client,
+                    exteriors=geom.get("exteriors") or [],
+                    interiors=geom.get("interiors") or [],
+                    equidistancia_m=0.0,
+                )
+                return {k: v for k, v in mdt.items() if k not in {"curvas", "cotas_vertices"}}
+            except Exception:
+                return None
+
+        async def _get_wms() -> bytes | None:
+            if not incluir_plano_catastral:
+                return None
+            return await _fetch_catastro_wms_png(client, loc["x_25829"], loc["y_25829"])
+
+        plano_png, mdt_summary = await asyncio.gather(_get_wms(), _get_mdt_summary())
+        if mdt_summary is not None:
+            ficha["altimetria_mdt"] = mdt_summary
 
     rc_label = _clean_rc(loc.get("catastro", {}).get("rc_parcela") or "")
     if not rc_label:

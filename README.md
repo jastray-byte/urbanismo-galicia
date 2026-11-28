@@ -2,7 +2,7 @@
 
 Servidor MCP y *skill* de Antigravity para consulta urbanística y territorial oficial en Galicia en tiempo real, exportación CAD/GIS y emisión de informes en `.pdf`:
 
-* **Catastro (OVC + INSPIRE WFS) + CartoCiudad (IGN):** localización por **dirección postal**, **Referencia Catastral**, **polígono y parcela rústica**, o **coordenadas** (`EPSG:25829` / `EPSG:4326`), conversión inversa, subparcelas rústicas y descarga oficial de geometría en **`.gml` INSPIRE** y **`.dxf` (`EPSG:25829`) para AutoCAD**.
+* **Catastro (OVC + INSPIRE WFS) + CartoCiudad (IGN):** localización por **dirección postal**, **Referencia Catastral**, **polígono y parcela rústica**, o **coordenadas** (`EPSG:25829` / `EPSG:4326`), conversión inversa, subparcelas rústicas y descarga oficial de geometría en **`.gml` INSPIRE** y **`.dxf` (`EPSG:25829`) para AutoCAD** con **curvas de nivel adaptativas (`MDT 2m` PNOA - IDEG)**.
 * **Plan Básico Autonómico (PBA / IDEG):** consulta paralela de asentamientos, ordenación territorial (`POL`, `PEOSE`, `PIA_PRS`, `PLS`, `PTI_PTE`) y afecciones sectoriales (`PatrimonioCultural`, `Augas`, `Costas`, `Transporte`, `Forestal`, `MedioAmbiente_CN`, `Riscos`, etc.) vía `ideg.xunta.gal`.
 * **SIOTUGA (Planeamiento Municipal):** listado de instrumentos y consulta puntual (`WMS 1.3.0 GetFeatureInfo` en GML) sobre las capas vectoriales municipales vía `siotuga.xunta.gal`.
 * **Informe Urbanístico en PDF:** generación automática de informe A4 corporativo con datos catastrales, plano de situación WMS de Catastro, planeamiento SIOTUGA y afecciones del PBA en la carpeta elegida por el usuario.

@@ -89,6 +89,7 @@ def build_parcel_dxf(
     parcel_geom: dict[str, Any],
     building_rings: list[list[tuple[float, float]]] | None = None,
     incluir_vertices: bool = False,
+    mdt_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Genera un archivo DXF R2010 en metros (EPSG:25829) listo para AutoCAD."""
     exteriors: list[list[tuple[float, float]]] = parcel_geom.get("exteriors") or []
@@ -108,6 +109,10 @@ def build_parcel_dxf(
     doc.layers.add("CATASTRO_TEXTO", color=7)                       # Blanco/Negro
     if incluir_vertices:
         doc.layers.add("CATASTRO_VERTICES", color=5)                # Azul
+    if mdt_data and mdt_data.get("disponible"):
+        doc.layers.add("CATASTRO_MDT_CURVAS_MAESTRAS", color=30, lineweight=25)     # Naranja
+        doc.layers.add("CATASTRO_MDT_CURVAS_SECUNDARIAS", color=252, lineweight=13) # Gris
+        doc.layers.add("CATASTRO_MDT_COTAS", color=4)                               # Cian
 
     msp = doc.modelspace()
 
@@ -156,6 +161,60 @@ def build_parcel_dxf(
         label += f"\\PSup. GML: {area_txt}"
     label += "\\PSRS: EPSG:25829"
 
+    curvas_dibujadas = 0
+    if mdt_data and mdt_data.get("disponible"):
+        for c in mdt_data.get("curvas") or []:
+            pts = c.get("points") or []
+            if len(pts) < 2:
+                continue
+            elev = float(c["elevation"])
+            layer = (
+                "CATASTRO_MDT_CURVAS_MAESTRAS"
+                if c.get("is_master")
+                else "CATASTRO_MDT_CURVAS_SECUNDARIAS"
+            )
+            msp.add_lwpolyline(
+                pts,
+                close=bool(c.get("closed")),
+                dxfattribs={"layer": layer, "elevation": elev},
+            )
+            curvas_dibujadas += 1
+            if c.get("is_master") and len(pts) >= 2:
+                mid = pts[len(pts) // 2]
+                msp.add_text(
+                    f"{elev:g}",
+                    height=round(max(0.7, min(2.2, text_h * 0.65)), 2),
+                    dxfattribs={
+                        "layer": "CATASTRO_MDT_CURVAS_MAESTRAS",
+                        "insert": (mid[0], mid[1], elev),
+                    },
+                )
+
+        # Cotas puntuales 3D en vértices y extremos Zmin/Zmax
+        cota_h = round(max(0.5, min(1.5, text_h * 0.5)), 2)
+        for vx, vy, vz in mdt_data.get("cotas_vertices") or []:
+            msp.add_point((vx, vy, vz), dxfattribs={"layer": "CATASTRO_MDT_COTAS"})
+            msp.add_text(
+                f"{vz:.2f}",
+                height=cota_h,
+                dxfattribs={
+                    "layer": "CATASTRO_MDT_COTAS",
+                    "insert": (vx + 0.4, vy - 0.5, vz),
+                },
+            )
+
+        zmin = mdt_data.get("z_min_m")
+        zmax = mdt_data.get("z_max_m")
+        dz = mdt_data.get("desnivel_m")
+        pm = mdt_data.get("pendiente_media_pct")
+        eq = mdt_data.get("equidistancia_m")
+        label += f"\\PMDT02: Z={zmin}..{zmax}m (dZ={dz}m"
+        if pm is not None:
+            label += f", pend~{pm}%"
+        label += ")"
+        if eq:
+            label += f"\\PEquidist. curvas: {eq:g}m (orientativo)"
+
     mtext = msp.add_mtext(
         label,
         dxfattribs={
@@ -176,5 +235,6 @@ def build_parcel_dxf(
         "area_gml_m2": area_val,
         "vertices_parcela": total_vertices,
         "edificaciones_incluidas": buildings_count,
+        "curvas_nivel_dibujadas": curvas_dibujadas,
         "srs": "EPSG:25829",
     }
