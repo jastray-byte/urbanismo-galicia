@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "urbanismo-galicia": {
+      "command": "C:\\Users\\<TU_USUARIO>\\.gemini\\config\\plugins\\urbanismo-galicia\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-I",
+        "C:\\Users\\<TU_USUARIO>\\.gemini\\config\\plugins\\urbanismo-galicia\\server\\urbanismo_galicia_mcp.py"
+      ]
+    }
+  }
+}

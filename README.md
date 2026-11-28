@@ -24,5 +24,5 @@ Servidor MCP y *skill* de Antigravity para consulta urbanística y territorial o
    python -m venv .venv
    .\.venv\Scripts\pip install -r requirements.txt
    ```
-3. Ajusta en `mcp_config.json` las rutas absolutas hacia `.venv\Scripts\python.exe` y `server\urbanismo_galicia_mcp.py` si el usuario de Windows cambia.
+3. Copia `mcp_config.example.json` como `mcp_config.json` y sustituye `<TU_USUARIO>` por tu usuario de Windows (en macOS/Linux apunta a `.venv/bin/python`).
 4. Recarga Antigravity para cargar el plugin.
