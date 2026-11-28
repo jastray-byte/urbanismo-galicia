@@ -1,9 +1,11 @@
 """Servidor MCP para consulta urbanística y territorial de Galicia.
 
 Integra en tiempo real:
-- Sede Electrónica del Catastro (OVC: Consulta_CPMRC, Consulta_RCCOOR, Consulta_DNPRC)
+- Sede Electrónica del Catastro (OVC: Consulta_CPMRC, Consulta_RCCOOR, Consulta_DNPRC y WMS)
+- Geocodificador oficial CartoCiudad (IGN) para búsquedas por dirección postal
 - Plan Básico Autonómico (PBA) y Ordenación del Territorio vía IDEG ArcGIS REST (MapServer/identify)
 - SIOTUGA (Planeamiento Municipal de Galicia) vía OGC WMS 1.3.0 (GetCapabilities + GetFeatureInfo GML)
+- Generación de informe urbanístico preliminar en PDF A4
 """
 
 from __future__ import annotations
@@ -12,11 +14,20 @@ import asyncio
 import json
 import logging
 import re
+import sys
 import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
 from mcp.server.mcpserver import MCPServer
+
+_SERVER_DIR = str(Path(__file__).resolve().parent)
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
+
+from pdf_report import build_urbanismo_pdf  # noqa: E402
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -36,6 +47,10 @@ CATASTRO_COORD_BASE = (
 )
 CATASTRO_CALLE_BASE = (
     "https://ovc.catastro.meh.es/ovcservweb/ovcswlocalizacionrc/ovccallejero.asmx"
+)
+CATASTRO_WMS_URL = "https://ovc.catastro.meh.es/Cartografia/WMS/ServidorWMS.aspx"
+CARTOCIUDAD_CANDIDATES_URL = (
+    "https://www.cartociudad.es/geocoder/api/geocoder/candidatesJsonp"
 )
 
 PBA_ORDENACION_SERVICES: list[str] = [
@@ -266,8 +281,17 @@ async def _catastro_datos_no_protegidos(
                 }
             )
 
+    cp = (root.findtext(f".//{ns}loine/{ns}cp") or "").strip()
+    cm = (root.findtext(f".//{ns}loine/{ns}cm") or "").strip()
+    codine_cat = f"{cp.zfill(2)}{cm.zfill(3)}" if cp and cm else ""
+    municipio_cat = (root.findtext(f".//{ns}dt/{ns}nm") or "").strip()
+    provincia_cat = (root.findtext(f".//{ns}dt/{ns}np") or "").strip()
+
     return {
         "rc_consultada": rc_clean,
+        "codine": codine_cat,
+        "municipio": municipio_cat,
+        "provincia": provincia_cat,
         "total_bienes": len(inmuebles),
         "bienes": inmuebles[:25],
         "truncado": len(inmuebles) > 25,
@@ -469,16 +493,97 @@ async def _query_siotuga_layer(
         return {"layer": layer_name, "error": str(exc), "features": []}
 
 
+async def _geocode_address_cartociudad(
+    client: httpx.AsyncClient, direccion: str
+) -> dict[str, Any]:
+    """Geocodifica una dirección postal española vía CartoCiudad IGN, priorizando Galicia."""
+    resp = await client.get(
+        CARTOCIUDAD_CANDIDATES_URL,
+        params={"q": direccion.strip(), "limit": "5"},
+    )
+    resp.raise_for_status()
+    raw = re.sub(r"^[^(]*\(|\)\s*;?\s*$", "", resp.text.strip())
+    candidates = json.loads(raw) if raw else []
+    if not candidates:
+        raise ValueError(
+            f"CartoCiudad (IGN) no encontró resultados para la dirección '{direccion}'."
+        )
+
+    galicia_prov = {"15", "27", "32", "36"}
+    chosen = next(
+        (
+            c
+            for c in candidates
+            if str(c.get("provinceCode") or "") in galicia_prov
+            or "galicia" in str(c.get("comunidadAutonoma") or "").lower()
+        ),
+        candidates[0],
+    )
+    return {
+        "direccion_buscada": direccion.strip(),
+        "direccion_encontrada": chosen.get("address") or "",
+        "muni": chosen.get("muni") or "",
+        "muniCode": str(chosen.get("muniCode") or ""),
+        "province": chosen.get("province") or "",
+        "postalCode": str(chosen.get("postalCode") or ""),
+        "lat": chosen.get("lat"),
+        "lng": chosen.get("lng"),
+        "refCatastral_ign": str(chosen.get("refCatastral") or "").strip(),
+        "tipo": chosen.get("type") or "",
+        "alternativas": [
+            {
+                "address": c.get("address"),
+                "muni": c.get("muni"),
+                "refCatastral": c.get("refCatastral"),
+            }
+            for c in candidates[1:4]
+        ],
+    }
+
+
+async def _fetch_catastro_wms_png(
+    client: httpx.AsyncClient, x29: float, y29: float
+) -> bytes | None:
+    """Descarga un plano parcelario PNG centrado en (x29, y29) EPSG:25829 desde el WMS de Catastro."""
+    half_w = 90.0
+    half_h = 49.0
+    bbox = f"{x29 - half_w},{y29 - half_h},{x29 + half_w},{y29 + half_h}"
+    try:
+        resp = await client.get(
+            CATASTRO_WMS_URL,
+            params={
+                "SERVICE": "WMS",
+                "VERSION": "1.1.1",
+                "REQUEST": "GetMap",
+                "LAYERS": "Catastro",
+                "STYLES": "",
+                "SRS": "EPSG:25829",
+                "BBOX": bbox,
+                "WIDTH": "850",
+                "HEIGHT": "460",
+                "FORMAT": "image/png",
+            },
+        )
+        resp.raise_for_status()
+        if "image/png" in (resp.headers.get("Content-Type") or "").lower():
+            return resp.content
+    except Exception:
+        return None
+    return None
+
+
 async def _resolve_location(
     client: httpx.AsyncClient,
-    referencia_catastral: str,
-    x: float | None,
-    y: float | None,
-    srs: str,
+    referencia_catastral: str = "",
+    x: float | None = None,
+    y: float | None = None,
+    srs: str = "EPSG:25829",
+    direccion: str = "",
 ) -> dict[str, Any]:
     rc = _clean_rc(referencia_catastral)
     notes: list[str] = []
     catastro_info: dict[str, Any] = {}
+    geocod_info: dict[str, Any] | None = None
 
     if rc:
         coord_data = await _catastro_coords_from_rc(client, rc, "EPSG:25829")
@@ -496,9 +601,35 @@ async def _resolve_location(
         catastro_info["x"] = x29
         catastro_info["y"] = y29
         catastro_info["srs"] = "EPSG:25829"
+    elif (direccion or "").strip():
+        geocod_info = await _geocode_address_cartociudad(client, direccion)
+        rc_ign = _clean_rc(geocod_info.get("refCatastral_ign") or "")
+        if len(rc_ign) >= 14:
+            coord_data = await _catastro_coords_from_rc(client, rc_ign, "EPSG:25829")
+            x29, y29 = coord_data["x"], coord_data["y"]
+            catastro_info = coord_data
+            try:
+                catastro_info["datos_inmuebles"] = await _catastro_datos_no_protegidos(
+                    client, rc_ign
+                )
+            except Exception as exc:
+                catastro_info["datos_inmuebles_error"] = str(exc)
+        elif geocod_info.get("lng") is not None and geocod_info.get("lat") is not None:
+            x29, y29, coord_notes = _normalize_xy_to_25829(
+                float(geocod_info["lng"]), float(geocod_info["lat"]), "EPSG:4326"
+            )
+            notes.extend(coord_notes)
+            catastro_info = await _catastro_rc_from_coords(client, x29, y29, "EPSG:25829")
+            catastro_info["x"] = x29
+            catastro_info["y"] = y29
+            catastro_info["srs"] = "EPSG:25829"
+        else:
+            raise ValueError(
+                f"CartoCiudad no devolvió coordenadas ni RC válidas para '{direccion}'."
+            )
     else:
         raise ValueError(
-            "Debes indicar una `referencia_catastral` o unas coordenadas (`x`, `y`)."
+            "Debes indicar `referencia_catastral`, `direccion` o coordenadas (`x`, `y`)."
         )
 
     lon, lat = (None, None)
@@ -509,7 +640,32 @@ async def _resolve_location(
         pass
 
     concello_info = await _resolve_concello_galicia(client, x29, y29)
-    return {
+    if not concello_info.get("codine"):
+        dnprc_data = catastro_info.get("datos_inmuebles")
+        if not isinstance(dnprc_data, dict) and catastro_info.get("rc_parcela"):
+            try:
+                dnprc_data = await _catastro_datos_no_protegidos(
+                    client, str(catastro_info["rc_parcela"])
+                )
+                catastro_info["datos_inmuebles"] = dnprc_data
+            except Exception:
+                dnprc_data = None
+        if isinstance(dnprc_data, dict) and dnprc_data.get("codine"):
+            concello_info = {
+                "codine": dnprc_data["codine"],
+                "concello": dnprc_data.get("municipio", ""),
+                "provincia": dnprc_data.get("provincia", ""),
+                "fuente_codine": "Catastro (loine)",
+            }
+        elif geocod_info and geocod_info.get("muniCode"):
+            concello_info = {
+                "codine": geocod_info["muniCode"],
+                "concello": geocod_info.get("muni", ""),
+                "provincia": geocod_info.get("province", ""),
+                "fuente_codine": "CartoCiudad (IGN)",
+            }
+
+    loc_out: dict[str, Any] = {
         "x_25829": x29,
         "y_25829": y29,
         "lon_4326": lon,
@@ -518,29 +674,130 @@ async def _resolve_location(
         "catastro": catastro_info,
         "concello_galicia": concello_info,
     }
+    if geocod_info is not None:
+        loc_out["geocodificacion"] = geocod_info
+    return loc_out
+
+
+def _select_pba_services(grupo: str) -> tuple[str, list[str]]:
+    grupo_norm = (grupo or "todas").lower().strip()
+    if grupo_norm == "basico":
+        return grupo_norm, PBA_BASICO_SERVICES
+    if grupo_norm == "ordenacion":
+        return grupo_norm, PBA_ORDENACION_SERVICES
+    if grupo_norm == "sectorial":
+        return grupo_norm, PBA_SECTORIAL_SERVICES
+    return grupo_norm, PBA_ORDENACION_SERVICES + PBA_SECTORIAL_SERVICES
+
+
+async def _collect_full_ficha(
+    client: httpx.AsyncClient,
+    referencia_catastral: str = "",
+    direccion: str = "",
+    x: float | None = None,
+    y: float | None = None,
+    srs: str = "EPSG:25829",
+    grupo_pba: str = "todas",
+) -> dict[str, Any]:
+    grupo_norm, pba_services = _select_pba_services(grupo_pba)
+    loc = await _resolve_location(
+        client,
+        referencia_catastral=referencia_catastral,
+        x=x,
+        y=y,
+        srs=srs,
+        direccion=direccion,
+    )
+    x29, y29 = loc["x_25829"], loc["y_25829"]
+    cod = str(loc["concello_galicia"].get("codine") or "")
+
+    pba_task = asyncio.gather(
+        *[_identify_ideg_service(client, svc, x29, y29, tol=5) for svc in pba_services]
+    )
+
+    async def _run_siotuga() -> dict[str, Any]:
+        if not cod:
+            return {"error": "No se pudo resolver el codine del concello."}
+        caps = await _get_siotuga_capabilities(client, cod)
+        lyrs = [c["name"] for c in caps.get("capas_vectoriales", [])]
+        if not lyrs:
+            return {
+                "codine": cod,
+                "mensaje": "Sin capas vectoriales consultables en SIOTUGA (revisar PBA).",
+                "wms_capabilities_url": caps["wms_capabilities_url"],
+                "planeamiento_detectado": [],
+            }
+        res = await asyncio.gather(
+            *[_query_siotuga_layer(client, cod, lyr, x29, y29) for lyr in lyrs]
+        )
+        return {
+            "codine": cod,
+            "capas_consultadas": len(lyrs),
+            "planeamiento_detectado": [q for q in res if q.get("features")],
+            "errores": [q for q in res if q.get("error")],
+            "wms_capabilities_url": caps["wms_capabilities_url"],
+        }
+
+    pba_results, siotuga_result = await asyncio.gather(pba_task, _run_siotuga())
+
+    afecciones_pba = [r for r in pba_results if r.get("hits")]
+    errores_pba = [
+        {"service": r["service"], "error": r["error"]}
+        for r in pba_results
+        if r.get("error")
+    ]
+
+    return {
+        "resumen_localizacion": loc,
+        "siotuga_planeamiento_municipal": siotuga_result,
+        "pba_afecciones": {
+            "grupo": grupo_norm,
+            "servicios_consultados": len(pba_services),
+            "afecciones_detectadas": afecciones_pba,
+            "errores": errores_pba,
+        },
+        "enlaces_oficiales": {
+            "visor_pba": "https://mapas.xunta.gal/visores/pba/",
+            "visor_siotuga": f"{SIOTUGA_BASE}/carto",
+            "sede_catastro": "https://www1.sedecatastro.gob.es/",
+        },
+        "aviso_tecnico": (
+            "Consulta orientativa basada en el centroide catastral o coordenada puntual "
+            "sobre los servicios públicos IDEG/PBA y SIOTUGA. Para parcelas extensas o bordes "
+            "de afección, verificar la geometría completa de parcela en los visores oficiales "
+            "y en los documentos normativos vigentes del PXOM/PBA."
+        ),
+    }
 
 
 @mcp.tool()
 async def localizar_parcela_catastro(
     referencia_catastral: str = "",
+    direccion: str = "",
     x: float | None = None,
     y: float | None = None,
     srs: str = "EPSG:25829",
 ) -> str:
-    """Localiza una parcela en Catastro (OVC) y obtiene sus coordenadas EPSG:25829/EPSG:4326,
-    datos catastrales no protegidos y código INE del concello gallego.
-
-    Usa este paso cuando dispongas de Referencia Catastral o coordenadas (UTM ETRS89 huso 29
-    o WGS84 EPSG:4326) y necesites resolver el municipio (`codine`) y las coordenadas oficiales.
+    """Localiza una parcela en Catastro (OVC) / CartoCiudad (IGN) y obtiene sus coordenadas
+    EPSG:25829/EPSG:4326, datos catastrales no protegidos y código INE del concello gallego.
+    Admite Referencia Catastral, dirección postal o coordenadas.
     """
     async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
-        loc = await _resolve_location(client, referencia_catastral, x, y, srs)
+        loc = await _resolve_location(
+            client,
+            referencia_catastral=referencia_catastral,
+            x=x,
+            y=y,
+            srs=srs,
+            direccion=direccion,
+        )
     return json.dumps(loc, indent=2, ensure_ascii=False)
 
 
 @mcp.tool()
 async def consultar_pba_afecciones(
     referencia_catastral: str = "",
+    direccion: str = "",
     x: float | None = None,
     y: float | None = None,
     srs: str = "EPSG:25829",
@@ -548,28 +805,27 @@ async def consultar_pba_afecciones(
     tolerancia_m: int = 5,
 ) -> str:
     """Consulta las capas oficiales del Plan Básico Autonómico (PBA) y Ordenación del Territorio
-    en la IDEG (ideg.xunta.gal) mediante ArcGIS REST `identify` sobre un punto o Referencia Catastral.
+    en la IDEG (ideg.xunta.gal) mediante ArcGIS REST `identify` sobre una RC, dirección o coordenada.
 
     Parámetros:
-    - referencia_catastral: RC de 14 o 20 caracteres (opcional si se indican x, y).
+    - referencia_catastral: RC de 14 o 20 caracteres (opcional si se indica direccion o x, y).
+    - direccion: Dirección postal en Galicia (geocodificada vía CartoCiudad IGN).
     - x, y: Coordenadas en el sistema indicado en `srs` (en EPSG:4326: x=longitud, y=latitud).
     - srs: 'EPSG:25829' (por defecto, UTM ETRS89 huso 29N) o 'EPSG:4326' / 'EPSG:25830'.
-    - grupo: 'todas' (completo), 'basico' (asentamientos, ordenación, patrimonio, aguas, costas, transporte, riesgos),
-      'ordenacion' (asentamientos y POL/PEOSE/PIA/PLS/PTI) o 'sectorial' (todas las afecciones sectoriales).
+    - grupo: 'todas' (completo), 'basico', 'ordenacion' o 'sectorial'.
     - tolerancia_m: Tolerancia de búsqueda en píxeles/entorno (por defecto 5).
     """
-    grupo_norm = (grupo or "todas").lower().strip()
-    if grupo_norm == "basico":
-        services = PBA_BASICO_SERVICES
-    elif grupo_norm == "ordenacion":
-        services = PBA_ORDENACION_SERVICES
-    elif grupo_norm == "sectorial":
-        services = PBA_SECTORIAL_SERVICES
-    else:
-        services = PBA_ORDENACION_SERVICES + PBA_SECTORIAL_SERVICES
+    grupo_norm, services = _select_pba_services(grupo)
 
     async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
-        loc = await _resolve_location(client, referencia_catastral, x, y, srs)
+        loc = await _resolve_location(
+            client,
+            referencia_catastral=referencia_catastral,
+            x=x,
+            y=y,
+            srs=srs,
+            direccion=direccion,
+        )
         x29, y29 = loc["x_25829"], loc["y_25829"]
         results = await asyncio.gather(
             *[
@@ -643,6 +899,7 @@ async def listar_capas_siotuga_concello(
 @mcp.tool()
 async def consultar_siotuga_planeamiento(
     referencia_catastral: str = "",
+    direccion: str = "",
     x: float | None = None,
     y: float | None = None,
     srs: str = "EPSG:25829",
@@ -650,14 +907,17 @@ async def consultar_siotuga_planeamiento(
     capas: list[str] | None = None,
 ) -> str:
     """Consulta el planeamiento urbanístico municipal en SIOTUGA (WMS 1.3.0 GetFeatureInfo GML)
-    para una parcela o coordenada en Galicia.
-
-    Resuelve automáticamente la Referencia Catastral, coordenadas EPSG:25829 y código INE
-    del concello si no se indican, descarga las capas vectoriales del planeamiento municipal
-    y devuelve la clasificación del suelo (`cla_ley`, `cat_ley`, `cat_plan`, instrumento, etc.).
+    para una dirección, Referencia Catastral o coordenada en Galicia.
     """
     async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
-        loc = await _resolve_location(client, referencia_catastral, x, y, srs)
+        loc = await _resolve_location(
+            client,
+            referencia_catastral=referencia_catastral,
+            x=x,
+            y=y,
+            srs=srs,
+            direccion=direccion,
+        )
         x29, y29 = loc["x_25829"], loc["y_25829"]
         cod = re.sub(r"\D", "", codine or "") or str(
             loc["concello_galicia"].get("codine") or ""
@@ -723,89 +983,110 @@ async def consultar_siotuga_planeamiento(
 @mcp.tool()
 async def ficha_urbanistica_completa(
     referencia_catastral: str = "",
+    direccion: str = "",
     x: float | None = None,
     y: float | None = None,
     srs: str = "EPSG:25829",
     grupo_pba: str = "todas",
 ) -> str:
-    """Genera una ficha urbanística preliminar completa en Galicia combinando:
-    1) Catastro (localización, coordenadas EPSG:25829/4326 y datos básicos no protegidos)
-    2) SIOTUGA (planeamiento municipal vigente/modificaciones puntuales y clasificación del suelo)
-    3) Plan Básico Autonómico - PBA (asentamientos, ordenación territorial y afecciones sectoriales).
+    """Genera una ficha urbanística preliminar completa en Galicia a partir de una
+    Referencia Catastral, dirección postal o coordenadas, combinando Catastro + SIOTUGA + PBA.
     """
-    grupo_norm = (grupo_pba or "todas").lower().strip()
-    if grupo_norm == "basico":
-        pba_services = PBA_BASICO_SERVICES
-    elif grupo_norm == "ordenacion":
-        pba_services = PBA_ORDENACION_SERVICES
-    elif grupo_norm == "sectorial":
-        pba_services = PBA_SECTORIAL_SERVICES
-    else:
-        pba_services = PBA_ORDENACION_SERVICES + PBA_SECTORIAL_SERVICES
-
     async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
-        loc = await _resolve_location(client, referencia_catastral, x, y, srs)
-        x29, y29 = loc["x_25829"], loc["y_25829"]
-        cod = str(loc["concello_galicia"].get("codine") or "")
+        ficha = await _collect_full_ficha(
+            client,
+            referencia_catastral=referencia_catastral,
+            direccion=direccion,
+            x=x,
+            y=y,
+            srs=srs,
+            grupo_pba=grupo_pba,
+        )
+    return json.dumps(ficha, indent=2, ensure_ascii=False)
 
-        pba_task = asyncio.gather(
-            *[_identify_ideg_service(client, svc, x29, y29, tol=5) for svc in pba_services]
+
+@mcp.tool()
+async def generar_informe_urbanistico_pdf(
+    carpeta_salida: str,
+    referencia_catastral: str = "",
+    direccion: str = "",
+    x: float | None = None,
+    y: float | None = None,
+    srs: str = "EPSG:25829",
+    grupo_pba: str = "todas",
+    nombre_archivo: str = "",
+    incluir_plano_catastral: bool = True,
+) -> str:
+    """Genera un informe urbanístico completo en formato .pdf (A4) en `carpeta_salida` a partir
+    de una Referencia Catastral, dirección postal o coordenadas.
+
+    Importante: si el usuario no ha indicado previamente en qué carpeta guardar el informe,
+    pregúntale primero antes de llamar a esta herramienta.
+    """
+    carpeta_clean = (carpeta_salida or "").strip()
+    if not carpeta_clean:
+        return json.dumps(
+            {
+                "requiere_carpeta": True,
+                "mensaje": "No se indicó carpeta de destino. Pregunta al usuario en qué carpeta desea guardar el informe urbanístico en PDF antes de generarlo.",
+            },
+            indent=2,
+            ensure_ascii=False,
         )
 
-        async def _run_siotuga() -> dict[str, Any]:
-            if not cod:
-                return {"error": "No se pudo resolver el codine del concello."}
-            caps = await _get_siotuga_capabilities(client, cod)
-            lyrs = [c["name"] for c in caps.get("capas_vectoriales", [])]
-            if not lyrs:
-                return {
-                    "codine": cod,
-                    "mensaje": "Sin capas vectoriales consultables en SIOTUGA (revisar PBA).",
-                    "wms_capabilities_url": caps["wms_capabilities_url"],
-                    "planeamiento_detectado": [],
-                }
-            res = await asyncio.gather(
-                *[_query_siotuga_layer(client, cod, lyr, x29, y29) for lyr in lyrs]
+    async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
+        ficha = await _collect_full_ficha(
+            client,
+            referencia_catastral=referencia_catastral,
+            direccion=direccion,
+            x=x,
+            y=y,
+            srs=srs,
+            grupo_pba=grupo_pba,
+        )
+        loc = ficha["resumen_localizacion"]
+        plano_png: bytes | None = None
+        if incluir_plano_catastral:
+            plano_png = await _fetch_catastro_wms_png(
+                client, loc["x_25829"], loc["y_25829"]
             )
-            return {
-                "codine": cod,
-                "capas_consultadas": len(lyrs),
-                "planeamiento_detectado": [q for q in res if q.get("features")],
-                "errores": [q for q in res if q.get("error")],
-                "wms_capabilities_url": caps["wms_capabilities_url"],
-            }
 
-        pba_results, siotuga_result = await asyncio.gather(pba_task, _run_siotuga())
+    rc_label = _clean_rc(loc.get("catastro", {}).get("rc_parcela") or "")
+    if not rc_label:
+        rc_label = f"{int(loc['x_25829'])}_{int(loc['y_25829'])}"
 
-    afecciones_pba = [r for r in pba_results if r.get("hits")]
-    errores_pba = [
-        {"service": r["service"], "error": r["error"]}
-        for r in pba_results
-        if r.get("error")
-    ]
+    raw_name = (nombre_archivo or "").strip()
+    if raw_name:
+        safe_name = re.sub(r'[<>:"/\\|?*]+', "_", raw_name)
+        if not safe_name.lower().endswith(".pdf"):
+            safe_name += ".pdf"
+    else:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M")
+        safe_name = f"Informe_Urbanistico_{rc_label}_{stamp}.pdf"
 
-    ficha = {
-        "resumen_localizacion": loc,
-        "siotuga_planeamiento_municipal": siotuga_result,
-        "pba_afecciones": {
-            "grupo": grupo_norm,
-            "servicios_consultados": len(pba_services),
-            "afecciones_detectadas": afecciones_pba,
-            "errores": errores_pba,
-        },
-        "enlaces_oficiales": {
-            "visor_pba": "https://mapas.xunta.gal/visores/pba/",
-            "visor_siotuga": f"{SIOTUGA_BASE}/carto",
-            "sede_catastro": "https://www1.sedecatastro.gob.es/",
-        },
-        "aviso_tecnico": (
-            "Consulta orientativa basada en el centroide catastral o coordenada puntual "
-            "sobre los servicios públicos IDEG/PBA y SIOTUGA. Para parcelas extensas o bordes "
-            "de afección, verificar la geometría completa de parcela en los visores oficiales "
-            "y en los documentos normativos vigentes del PXOM/PBA."
-        ),
+    if referencia_catastral:
+        criterio = f"Referencia Catastral: {_clean_rc(referencia_catastral)}"
+    elif direccion:
+        criterio = f"Dirección postal: {direccion.strip()}"
+    else:
+        criterio = f"Coordenadas ({srs}): {x}, {y}"
+
+    out_dir = Path(carpeta_clean).expanduser().resolve()
+    out_path = out_dir / safe_name
+    build_urbanismo_pdf(
+        output_path=out_path,
+        ficha=ficha,
+        plano_catastral_png=plano_png,
+        criterio_entrada=criterio,
+    )
+
+    result = {
+        "pdf_generado": str(out_path),
+        "tamano_bytes": out_path.stat().st_size,
+        "plano_catastral_incrustado": plano_png is not None,
+        "resumen": ficha,
     }
-    return json.dumps(ficha, indent=2, ensure_ascii=False)
+    return json.dumps(result, indent=2, ensure_ascii=False)
 
 
 if __name__ == "__main__":
