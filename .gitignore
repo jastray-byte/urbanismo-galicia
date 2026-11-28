@@ -1,0 +1,15 @@
+# Entorno virtual local y cachés de Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Archivos temporales y del sistema operativo
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+desktop.ini
