@@ -18,7 +18,10 @@ Servidor MCP y *skill* de Antigravity para consulta urbanística y territorial o
 * `generar_informe_urbanistico_pdf`
 
 ## Instalación en un nuevo equipo
-1. Clona este repositorio dentro de `~/.gemini/config/plugins/urbanismo-galicia`.
+1. Clona este repositorio dentro de `~/.gemini/config/plugins/urbanismo-galicia`:
+   ```powershell
+   git clone https://github.com/jastray-byte/Urbanismo-Galicia-MCP.git "$HOME\.gemini\config\plugins\urbanismo-galicia"
+   ```
 2. Crea el entorno virtual e instala las dependencias:
    ```powershell
    python -m venv .venv
